@@ -15,7 +15,8 @@ white-box detector also pays for the observation (min/max/mean/std at 6 points, 
 in the model); a black-box one only reads the logits.
 
 Energy (if the Pi run measured power): energy added per run above idle, in mJ, from the PMIC
-(SoC and memory rails). For the classical detectors it is measured. For the LM it is measured
+(SoC and memory rails). For the classical detectors it is measured; for white-box ones the
+observation's share is its extra time x the classifier's active power (see build_table). For the LM it is measured
 if a scripts/power_log.py result for that model exists in the same results folder
 (lm-<model>.json, with "queries" added by hand), and otherwise estimated as LM time x (power
 under full 4-thread load - idle), with the full-load power taken from the classifier phase;
@@ -89,12 +90,18 @@ def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame,
     energy = energy_inputs(run)
     auc = quality.set_index("detector")
     classical_mb = run["peak_rss_mb"]
+    # The white-box observation's energy: its extra time x the classifier's active power. Not
+    # the difference of the two measured phases: they run one after the other while the
+    # fanless Pi heats up, so the second runs throttled at lower power and the difference
+    # mixes the observation's cost with the throttling (it can even come out negative).
+    observe_mj = None
+    if energy is not None and energy["full_load_w"] is not None:
+        observe_mj = observe / 1000 * (energy["full_load_w"] - energy["idle_w"]) * 1000
+
     def classical_mj(phase: str, level: str) -> float | None:
         if energy is None:
             return None
-        e = energy["active_mj"]
-        observe_mj = e["classifier_monitored"] - e["classifier"] if level == "whitebox" else 0.0
-        return observe_mj + e[phase]
+        return (observe_mj if level == "whitebox" else 0.0) + energy["active_mj"][phase]
 
     phases = {"range_whitebox": "range check", "confidence_blackbox": "entropy (black-box features)"}
     rows = [
@@ -110,7 +117,8 @@ def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame,
               "auroc": auc.loc[key, "auroc_weighted"] if key in auc.index else None,
               "auroc_in_range": auc.loc[key, "auroc_in_range"] if key in auc.index else None,
               "added_mj": classical_mj(phases.get(key, key.replace("_subset", "")), level),
-              "energy_source": "measured" if energy else None}
+              "energy_source": (None if energy is None else "measured" if level == "blackbox"
+                                else "measured + observation estimated from its time")}
              for name, family, level, ms, key in rows]
     names = {"probe": "LM probe", "single": "LM single-pass", "gen": "LM generative"}
     keys = {"probe": "lm_probe", "single": "lm_single_pass"}
@@ -165,7 +173,9 @@ def main(config_path: str | None, pi_json: str | None) -> None:
     figures.plot_overhead(table, timed["classifier"], results / "figures" / "overhead")
 
     pd.set_option("display.width", 200)
-    print(f"{run['device']}, fanless: {run['temp_before_c']}-{run['temp_after_c']} C, "
+    temps = [t for t in [run["temp_before_c"], run["temp_after_c"]] + [p["temp_c"] for p in run["phases"]]
+             if t is not None]
+    print(f"{run['device']}, fanless: {min(temps):.0f}-{max(temps):.0f} C, "
           f"{run['throttled_before']} -> {run['throttled_after']}")
     print(f"classifier alone {timed['classifier']:.1f} ms; white-box observation "
           f"+{timed['classifier_monitored'] - timed['classifier']:.1f} ms\n")

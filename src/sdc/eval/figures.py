@@ -352,8 +352,8 @@ def plot_overhead(overhead_table: pd.DataFrame, classifier_ms: float, out_path: 
     right.set_title("Cost of every detector")
     fig.suptitle("Raspberry Pi 5, CPU only, no fan (throttled)", x=0.01, ha="left",
                  fontsize=12, fontweight="bold")
-    fig.text(0.01, -0.03, "White-box cost includes computing the layer statistics in the model "
-             "(+12 ms). LM: median over the four prompt types, line = their range. "
+    fig.text(0.01, -0.03, "White-box cost includes computing the layer statistics in the model. "
+             "LM: median over the four prompt types, line = their range. "
              "Generative and 1.7B were timed on a few runs only.", color=TEXT_SECONDARY, fontsize=8)
     fig.tight_layout()
     _save(fig, out_path)
