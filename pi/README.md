@@ -1,11 +1,12 @@
 # Raspberry Pi 5 setup
 
-Target: Pi 5, 8 GB, 4x Cortex-A76 @ 2.4 GHz, CPU only (no Hailo NPU: it cannot be
-fault-injected or observed layer by layer). The classifier and the LM detectors
-share the same 8 GB.
+Target: Pi 5, 4 GB, 4x Cortex-A76 @ 2.4 GHz, CPU only, no fan (no Hailo NPU: it cannot be
+fault-injected or observed layer by layer). Debian 13 (trixie), Python 3.13. The classifier
+and the LM detectors share the same 4 GB; Qwen3-1.7B needs about 3 GB free (close VS Code).
 
-**Status: nothing here has been done yet.** All code so far has only run on a Mac. See
-[docs/README.md](../docs/README.md) for full project context.
+**Status: done (December 1, 2026).** Faulty LiteRT models, classical overhead and energy, and
+the LM runs have all run here; results are in `pi/overhead/results/` and `pi/lm/results/`, and
+summarized in [docs/results.md](../docs/results.md).
 
 ## Running the faulty LiteRT models (scripts/11_run_faulty_tflite.py)
 

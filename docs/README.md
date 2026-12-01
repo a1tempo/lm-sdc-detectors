@@ -109,7 +109,7 @@ Scripts run in number order. `[done]` means implemented and tested on fake data.
 ```text
 Reem's files: checkpoint, test_indices.json, EuroSAT
         |
-00_export_models      [stub]  TFLite conversion for overhead measurement
+00_export_models      [stub]  not needed: 09_prepare_overhead and 10_export_faulty_tflite convert
         |
 01_make_splits        [done]  -> runs/splits.json
         |
@@ -117,7 +117,7 @@ Reem's files: checkpoint, test_indices.json, EuroSAT
         |
 03_reference_ranges   [done]  -> runs/reference_ranges.json   (fit data only)
         |
-04_pilot              [stub]  sets injections per image, LM size, subsampling
+04_pilot              [stub]  not needed: a 500-run pilot set injections_per_image = 10 by hand
         |
 05_inject             [done]  -> runs/faults/fit, eval: Parquet shards, campaign.json
         |
@@ -126,7 +126,8 @@ Reem's files: checkpoint, test_indices.json, EuroSAT
         |
 08_evaluate           [done]  -> results/evaluation/   (08_figures -> results/figures/)
         |
-09_overhead           [stub]  separate session on the Pi
+09_overhead           [done]  on the Pi (09_prepare_overhead on the Mac first; 09_summarize_overhead after)
+10/11_faulty_tflite   [done]  faulty LiteRT models on the Pi: 301/301 match PyTorch
 ```
 
 **One faulty run** (`run_one` in `campaign.py`):
@@ -170,12 +171,12 @@ Tests are in `tests/`, in a file named after the module.
 
 **Ported from Reem's notebook.** The transforms, the seed-42 split, and the model definition are in use and tested. `convert_fp32` and `convert_int8` in `src/sdc/model/tflite.py` were ported but **have never been run** in this repo. The original notebook is at `notebooks/reem_TFLite_EuroSAT_ResNet18.ipynb`, from [reemshehayib/TFLite-Deployment-of-ResNet18-on-EuroSAT-Dataset](https://github.com/reemshehayib/TFLite-Deployment-of-ResNet18-on-EuroSAT-Dataset).
 
-**Still stubs:**
-- `feature_vector` in `stats.py` (it can use `observation_columns` from `serialize.py`)
-- `src/sdc/detectors/classical/`, `freeze_threshold` in `base.py`, and `lm/api_reference.py`
-- `src/sdc/eval/` and `src/sdc/overhead/`
-- `load_interpreter`, `run_tflite`, and `check_layer_alignment` in `src/sdc/model/tflite.py`
-- `scripts/00`, `04`, `06`, `08`, and `09`
+**Still stubs (none needed for the results):**
+- `lm/api_reference.py` and part of `lm/common.py`
+- `ablation_table` in `src/sdc/eval/stratify.py`
+- `src/sdc/overhead/energy.py` and `cost_model.py` (energy is measured instead: `measure.py`)
+- `check_layer_alignment` in `src/sdc/model/tflite.py`
+- `scripts/00` and `04`
 
 ---
 
@@ -389,17 +390,10 @@ Each script takes `--config some_overlay.yaml` to override settings in `configs/
 
 ## 12. What is next
 
-**Now, no real data needed:**
-1. Build the classical detectors and evaluation metrics, tested on fake records.
-
-**When Reem's files arrive:**
-2. Run scripts `01`–`03` and check `clean_accuracy`. Runs made with random weights must be thrown away.
-3. Write and run the pilot (`scripts/04_pilot.py` is still a stub), set `injections_per_image`, and choose the language-model size.
-4. Get team sign-off on [section 10](#10-open-questions-for-the-team), then run the full campaign.
-
-**In parallel:**
-- Micah: LM detectors are built and piloted on a laptop ([`docs/lm-detectors.md`](lm-detectors.md)). Next: Qwen3 on the Pi, and deciding how many runs to score and where.
-- Reem and Arvin: Pi setup and the power-measurement procedure (`pi/README.md` has a checklist).
+All experiments are done (December 1, 2026); the numbers, figures and caveats are in
+[`docs/results.md`](results.md). Next:
+1. Poster (December 7) and paper (December 11).
+2. Optional: the ablation table (`ablation_table` in `stratify.py`) and a pipeline diagram for the poster.
 
 ---
 
