@@ -5,9 +5,9 @@ separate process, measures idle power first, runs the command, and writes:
     <out>.csv    t_s, watts, temp_c for every reading (t_s from the start of the idle wait)
     <out>.json   idle power, mean power while the command ran, duration, energy, exit code
 
-Example, the LM detectors on a few runs (energy per query = energy / number of queries):
-    python scripts/power_log.py --out pi/overhead/results/pi-20261201/lm-0.6b -- \\
-        python pi/lm/pi_bench.py ...
+Used by pi/lm/energy_run.sh for the LM detectors, e.g.
+    python scripts/power_log.py --out pi/overhead/results/pi-20261201/lm/0.6b-probe-power -- \\
+        ~/lm-venv/bin/python pi/lm/pi_bench.py ...
 
 The command's output and exit code pass through. Same method as scripts/09_overhead.py, so
 the numbers are comparable.
@@ -39,6 +39,8 @@ def main() -> int:
         raise SystemExit("can't read power (vcgencmd pmic_read_adc gave nothing): run on a Pi 5")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
+    # Not out.with_suffix(): a name like "0.6b-probe-power" would lose ".6b-probe-power".
+    csv_path, json_path = out.parent / f"{out.name}.csv", out.parent / f"{out.name}.json"
 
     info = {"command": command, "started": datetime.now(timezone.utc).isoformat(),
             "throttled_before": read_throttled(), "temp_before_c": read_cpu_temp_c(),
@@ -61,15 +63,15 @@ def main() -> int:
         "active_energy_j": None if busy is None or idle is None else (busy - idle) * seconds,
         "samples": len(sampler.samples),
     })
-    with open(out.with_suffix(".csv"), "w", newline="") as f:
+    with open(csv_path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["t_s", "watts", "temp_c"])
         for t, w, c in sampler.samples:
             writer.writerow([round(t - idle_start, 3), round(w, 4), c])
-    out.with_suffix(".json").write_text(json.dumps(info, indent=2))
+    json_path.write_text(json.dumps(info, indent=2))
     print(f"power: idle {idle:.2f} W, running {busy:.2f} W for {seconds:.1f} s = "
           f"{info['energy_j']:.1f} J ({info['active_energy_j']:.1f} J above idle); "
-          f"wrote {out.with_suffix('.json')}", file=sys.stderr)
+          f"wrote {json_path}", file=sys.stderr)
     return code
 
 

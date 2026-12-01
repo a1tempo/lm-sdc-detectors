@@ -16,10 +16,10 @@ in the model); a black-box one only reads the logits.
 
 Energy (if the Pi run measured power): energy added per run above idle, in mJ, from the PMIC
 (SoC and memory rails). For the classical detectors it is measured; for white-box ones the
-observation's share is its extra time x the classifier's active power (see build_table). For the LM it is measured
-if a scripts/power_log.py result for that model exists in the same results folder
-(lm-<model>.json, with "queries" added by hand), and otherwise estimated as LM time x (power
-under full 4-thread load - idle), with the full-load power taken from the classifier phase;
+observation's share is its extra time x the classifier's active power (see build_table). For the LM, energy per query is
+the LM's power above idle x its time: the power is measured if pi/lm/energy_run.sh results
+are in pi/overhead/results/pi-*/lm/ (<model>-<pass>-power.json from scripts/power_log.py), and
+otherwise taken from the classifier phase (full 4-thread load) as an estimate;
 `energy_source` says which. Writes
 <paths.results>/overhead/overhead.csv and the figure <paths.results>/figures/overhead.
 """
@@ -127,9 +127,10 @@ def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame,
         key = (f"{keys[r['pass']]}_{r['access_level']}_{r['condition']}"
                if r["pass"] in keys and r["model"] == "0.6b" else None)
         extra = observe if r["access_level"] == "whitebox" else logits
-        measured = (lm_power or {}).get(r["model"])
+        measured = (lm_power or {}).get((r["model"], r["pass"]))
         if measured:
-            added_mj, source = measured["active_mj_per_query"], "measured (power_log, all prompts)"
+            added_mj = r["median_s"] * measured["active_w"] * 1000
+            source = "measured LM power x LM time"
         elif energy and energy["full_load_w"] is not None:
             added_mj = r["median_s"] * (energy["full_load_w"] - energy["idle_w"]) * 1000
             source = "estimated (time x full-load power)"
@@ -149,14 +150,16 @@ def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame,
     return out
 
 
-def lm_power(folder: Path) -> dict:
-    """Measured LM energy per query from power_log.py results named lm-<model>.json."""
+def lm_power(results_root: Path) -> dict:
+    """Measured LM power above idle (W) per (model, pass), from pi/lm/energy_run.sh results:
+    <results_root>/pi-<date>/lm/<model>-<pass>-power.json; the newest run of each wins."""
     found = {}
-    for path in folder.glob("lm-*.json"):
+    for path in sorted(results_root.glob("pi-*/lm/*-power.json")):
         data = json.loads(path.read_text())
-        if data.get("queries") and data.get("active_energy_j") is not None:
-            found[path.stem.removeprefix("lm-")] = {
-                "active_mj_per_query": data["active_energy_j"] * 1000 / data["queries"]}
+        model, _, pass_ = path.name.removesuffix("-power.json").partition("-")
+        if data.get("exit_code") == 0 and data.get("mean_w") is not None and data.get("idle_w") is not None:
+            found[(model, pass_)] = {"active_w": data["mean_w"] - data["idle_w"], "mean_w": data["mean_w"],
+                                     "idle_w": data["idle_w"], "seconds": data["seconds"]}
     return found
 
 
@@ -166,7 +169,11 @@ def main(config_path: str | None, pi_json: str | None) -> None:
     print(f"Pi run: {pi_json.relative_to(REPO_ROOT)}")
     run, timed = pi_phases(pi_json)
     quality = pd.read_csv(results / "evaluation" / "lm_comparison.csv")
-    table = build_table(run, timed, lm_medians(), quality, lm_power(pi_json.parent))
+    measured_lm = lm_power(REPO_ROOT / "pi" / "overhead" / "results")
+    for (model, pass_), m in sorted(measured_lm.items()):
+        print(f"LM {model} {pass_}: {m['mean_w']:.2f} W running, {m['idle_w']:.2f} W idle "
+              f"({m['seconds']:.0f} s measured)")
+    table = build_table(run, timed, lm_medians(), quality, measured_lm)
     out = results / "overhead"
     out.mkdir(parents=True, exist_ok=True)
     table.to_csv(out / "overhead.csv", index=False)

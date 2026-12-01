@@ -205,7 +205,7 @@ def main(args) -> None:
     env["resumed_rows"] = len(rows)
     if rows:
         print(f"resuming: {len(rows)} queries already saved in {out}")
-    passes = args.passes.split(",")
+    passes = [name for name in args.passes.split(",") if name and name != "none"]
 
     def record(p, name, seconds, p_yes, p_no, **extra):
         row = {"run_id": p["run_id"], "label": p["label"], "access_level": p["access_level"],
@@ -295,7 +295,8 @@ if __name__ == "__main__":
     p.add_argument("--gen-level", default="whitebox", choices=["blackbox", "whitebox"])
     p.add_argument("--gen-condition", default="zero_shot", choices=["zero_shot", "reference"])
     p.add_argument("--max-tokens", type=int, default=2048)
-    p.add_argument("--passes", default="single,probe", help="single, probe, or both (comma-separated)")
+    p.add_argument("--passes", default="single,probe",
+                   help="single, probe, both (comma-separated), or none (generative only)")
     p.add_argument("--save-every", type=int, default=20, help="save after this many queries")
     p.add_argument("--compare", default=None, help="another output dir of this script")
     p.add_argument("--out", required=True)

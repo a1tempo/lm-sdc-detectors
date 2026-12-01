@@ -63,11 +63,15 @@ USB, Ethernet or regulator losses, so it is below wall power; it is for comparin
 the same Pi. Idle power is measured for 30 s at the start and the end, and every phase reports
 its mean power and energy per call (total and above idle). Fast phases run for at least 10 s.
 
-**The LM's energy** can be measured the same way by wrapping any LM command:
-`python scripts/power_log.py --out pi/overhead/results/pi-<date>/lm-0.6b -- <command>`, then add
-`"queries": <number of LM queries the command made>` to the JSON it writes.
-`scripts/09_summarize_overhead.py` uses it; without it, LM energy is estimated as LM time x
-(power under full load - idle) and labeled as an estimate.
+**The LM's energy:** `pi/lm/energy_run.sh` runs short `pi_bench.py` benches (0.6B and 1.7B;
+single-pass, probe and generative) each inside `scripts/power_log.py`, using Micah's LM setup on
+the Pi (`~/lm-venv`, `~/models`, `~/pi-kit/prompts.jsonl`). About 25-35 min:
+```bash
+cd ~/lm-sdc-detectors && NTFY_RETRY_MINUTES=720 nohup scripts/notify.sh bash pi/lm/energy_run.sh > ~/lm-energy.log 2>&1 &
+```
+Results go to `pi/overhead/results/pi-<date>/lm/`; copy that folder back and commit it.
+`scripts/09_summarize_overhead.py` then uses the LM's measured power x its timing (from the
+long run) for energy per query, instead of the estimate from the classifier's power.
 
 The Pi has no fan and throttles at about 85 C; the LM timings were taken the same way, and
 the script logs temperature and `vcgencmd get_throttled` before and after each phase.
