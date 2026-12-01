@@ -1,0 +1,21 @@
+{
+  "command": [
+    "bash",
+    "pi/lm/overnight_run.sh"
+  ],
+  "started": "2026-12-01T05:22:02.879048+00:00",
+  "throttled_before": "throttled=0xe0000",
+  "temp_before_c": 72.7,
+  "power_source": "vcgencmd pmic_read_adc (sum of V x A over PMIC rails)",
+  "interval_s": 1.0,
+  "exit_code": 0,
+  "finished": "2026-12-01T15:35:05.953731+00:00",
+  "throttled_after": "throttled=0xe0006",
+  "temp_after_c": 84.8,
+  "idle_w": 2.5284603911542467,
+  "mean_w": 4.908203398277846,
+  "seconds": 36750.53711607,
+  "energy_j": 180379.1111616309,
+  "active_energy_j": 87456.83371000386,
+  "samples": 35788
+}

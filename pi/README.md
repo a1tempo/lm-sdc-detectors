@@ -73,6 +73,15 @@ Results go to `pi/overhead/results/pi-<date>/lm/`; copy that folder back and com
 `scripts/09_summarize_overhead.py` then uses the LM's measured power x its timing (from the
 long run) for energy per query, instead of the estimate from the classifier's power.
 
+**Overnight LM quality run:** `pi/lm/overnight_run.sh` runs the 0.6B generative detector
+(white-box zero-shot, 400 eval + 100 fit runs) and the 1.7B probe pass (black- and white-box
+zero-shot, 400 + 400 each), notifying after each part; about 10 h. Run it inside
+`scripts/power_log.py --interval 1 --out pi/lm/results/pi-overnight/overnight-power`, and copy
+`~/lm-overnight.log` into `pi/lm/results/pi-overnight/` with the results:
+`scripts/09_summarize_overhead.py` splits the power log by part using the times in that log.
+Then `scripts/08_evaluate.py --only comparison ... --lm-overnight pi/lm/results/pi-overnight`.
+The first run (Dec 1) ran at about 89 C, throttled the whole time.
+
 The Pi has no fan and throttles at about 85 C; the LM timings were taken the same way, and
 the script logs temperature and `vcgencmd get_throttled` before and after each phase.
 

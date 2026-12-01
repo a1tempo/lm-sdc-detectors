@@ -20,6 +20,9 @@ detectors), and AUROC is reported for the 31 in-range SDCs, the other SDCs, and 
 reweighted to the full eval split's proportions (the subset keeps every in-range SDC but
 only a sample of the others). LM single-pass scores come from <prefix>-{fit,eval}/results.csv;
 the LM probe needs <prefix>-{fit,eval}/hidden.npz too and is skipped without it.
+--lm-overnight adds the 0.6B generative detector (white-box zero-shot; threshold from the 50
+masked runs among the 100 fit runs it was run on) and Qwen3-1.7B single-pass and probe
+(zero-shot), from the overnight Pi run.
 """
 
 import argparse
@@ -79,11 +82,7 @@ def overall(scores: pd.DataFrame, n_resamples: int, ci: float) -> pd.DataFrame:
             "auroc_in_range": auroc(y[hard], group["score"].to_numpy()[hard]),
             "threshold": threshold,
         })
-        per_run.append(pd.DataFrame({
-            "detector": name, "run_id": ev_sub["run_id"].to_numpy(), "image_id": ev_sub["image_id"].to_numpy(),
-            "stratum": ev_strata, "is_sdc": ev_y, "weight": weights, "score": ev_s, "threshold": threshold,
-        }))
-    return pd.DataFrame(rows), pd.concat(per_run, ignore_index=True)
+    return pd.DataFrame(rows)
 
 
 def data_size(fit: pd.DataFrame, ev: pd.DataFrame, target_fpr: float, n_resamples: int,
@@ -141,7 +140,8 @@ def probe_oof(features: np.ndarray, y: np.ndarray, groups: np.ndarray) -> np.nda
 
 
 def lm_comparison(fit_runs, ev_runs, fit_scores, ev_scores, fit_manifest, ev_manifest,
-                  lm_prefix: str | None, target_fpr: float, n_resamples: int, ci: float):
+                  lm_prefix: str | None, target_fpr: float, n_resamples: int, ci: float,
+                  lm_overnight: str | None = None):
     fit_sub = fit_runs.set_index("run_id").loc[fit_manifest["run_ids"]].reset_index()
     ev_sub = ev_runs.set_index("run_id").loc[ev_manifest["run_ids"]].reset_index()
     for name, sub, manifest in (("fit", fit_sub, fit_manifest), ("eval", ev_sub, ev_manifest)):
@@ -155,6 +155,14 @@ def lm_comparison(fit_runs, ev_runs, fit_scores, ev_scores, fit_manifest, ev_man
     ev_y = (ev_sub["label"] == "sdc").to_numpy()
     fit_masked = ~fit_y
     resamples = image_resamples(ev_sub["image_id"].to_numpy(), n_resamples)
+
+    def lm_probe(hidden_fit, hidden_ev, key_suffix):
+        """Logistic-regression probe on the LM's hidden state: out-of-fold fit scores, eval scores."""
+        h_fit = np.stack([hidden_fit[f"{i}{key_suffix}"] for i in fit_sub["run_id"]])
+        h_ev = np.stack([hidden_ev[f"{i}{key_suffix}"] for i in ev_sub["run_id"]])
+        oof = probe_oof(h_fit, fit_y, fit_sub["image_id"].to_numpy())
+        model = make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=5000))
+        return oof, model.fit(h_fit, fit_y).predict_proba(h_ev)[:, 1]
 
     # (name, trained on, scores used for the threshold, threshold-or-None, eval scores)
     detectors = []
@@ -187,12 +195,45 @@ def lm_comparison(fit_runs, ev_runs, fit_scores, ev_scores, fit_manifest, ev_man
                 detectors.append((f"lm_single_pass_{level}_{cond}", "none",
                                   lm(fit_res, fit_sub), None, lm(ev_res, ev_sub)))
                 if len(hidden) == 2:
-                    h_fit = np.stack([hidden["fit"][f"{i}|{level}|{cond}"] for i in fit_sub["run_id"]])
-                    h_ev = np.stack([hidden["eval"][f"{i}|{level}|{cond}"] for i in ev_sub["run_id"]])
-                    oof = probe_oof(h_fit, fit_y, fit_sub["image_id"].to_numpy())
-                    model = make_pipeline(StandardScaler(), LogisticRegression(C=1.0, max_iter=5000))
-                    ev_p = model.fit(h_fit, fit_y).predict_proba(h_ev)[:, 1]
+                    oof, ev_p = lm_probe(hidden["fit"], hidden["eval"], f"|{level}|{cond}")
                     detectors.append((f"lm_probe_{level}_{cond}", "fit subset", oof, None, ev_p))
+
+    if lm_overnight:
+        root = Path(lm_overnight)
+
+        def results(part, sub):
+            """Scores of a part, in the subset's run order (None if the part is missing)."""
+            path = root / part / "results.csv"
+            if not path.exists():
+                print(f"  {path} not found: skipping it")
+                return None
+            r = pd.read_csv(path).set_index("run_id")
+            return r.reindex(sub["run_id"])["score"].to_numpy()
+
+        # Generative, 0.6B, white-box zero-shot. Only the first 100 fit runs were run (50 masked),
+        # so its threshold comes from those 50 masked runs.
+        gen_fit, gen_ev = results("0.6b-gen-fit", fit_sub), results("0.6b-gen-eval", ev_sub)
+        if gen_fit is not None and gen_ev is not None:
+            if np.isnan(gen_ev).any():
+                raise ValueError("0.6b-gen-eval does not cover the whole eval subset")
+            have = ~np.isnan(gen_fit)
+            threshold = threshold_for_fpr(gen_fit[have & fit_masked], target_fpr)
+            print(f"  generative threshold from {int((have & fit_masked).sum())} fit masked runs")
+            detectors.append(("lm_generative_whitebox_zero_shot", "none", None, threshold, gen_ev))
+
+        # 1.7B, zero-shot: the probe pass also gives the single-pass score.
+        for level in ("blackbox", "whitebox"):
+            part = f"1.7b-probe-{{}}-{level}-zero_shot"
+            s_fit, s_ev = results(part.format("fit"), fit_sub), results(part.format("eval"), ev_sub)
+            if s_fit is None or s_ev is None:
+                continue
+            if np.isnan(s_fit).any() or np.isnan(s_ev).any():
+                raise ValueError(f"{part.format('*')} does not cover the whole fit and eval subsets")
+            detectors.append((f"lm_single_pass_1.7b_{level}_zero_shot", "none", s_fit, None, s_ev))
+            h_fit = np.load(root / part.format("fit") / "hidden.npz")
+            h_ev = np.load(root / part.format("eval") / "hidden.npz")
+            oof, ev_p = lm_probe(h_fit, h_ev, f"|{level}|zero_shot")
+            detectors.append((f"lm_probe_1.7b_{level}_zero_shot", "fit subset", oof, None, ev_p))
 
     rows, per_run = [], []
     in_range_keep = ev_strata != "sdc_out_of_range"
@@ -275,7 +316,7 @@ def main(args) -> None:
         comparison, per_run = lm_comparison(
             runs["fit"], runs["eval"], scores["fit"], scores["eval"],
             read_manifest(args.fit_subset), read_manifest(args.eval_subset),
-            args.lm_prefix, target_fpr, n_resamples, ci)
+            args.lm_prefix, target_fpr, n_resamples, ci, args.lm_overnight)
         comparison.to_csv(out_dir / "lm_comparison.csv", index=False)
         per_run.to_csv(out_dir / "lm_comparison_scores.csv", index=False)
         print(fmt(comparison))
@@ -290,6 +331,9 @@ if __name__ == "__main__":
     parser.add_argument("--lm-prefix", default=None,
                         help="LM results prefix: <prefix>-fit/results.csv, <prefix>-eval/results.csv "
                              "(and hidden.npz for the probe)")
+    parser.add_argument("--lm-overnight", default=None,
+                        help="folder of the overnight Pi run (pi/lm/results/pi-overnight): adds the "
+                             "0.6B generative detector and the 1.7B single-pass and probe")
     parser.add_argument("--only", choices=["all", "comparison"], default="all",
                         help="'comparison' redoes only the classical vs. LM table")
     parser.add_argument("--resamples", type=int, default=None,

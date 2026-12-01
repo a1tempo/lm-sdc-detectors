@@ -3,7 +3,7 @@
 Every function reads a table written by scripts/08_evaluate.py and saves one figure.
 Colors follow the detector, never its rank, and are the same in every figure:
 boosted trees blue, logistic regression orange, LM probe aqua, LM single-pass yellow,
-range check / entropy green. LM detectors are drawn dashed, so classical vs. LM never
+LM generative pink, range check / entropy green. LM detectors are drawn dashed, so classical vs. LM never
 depends on color alone. The palette passed the colorblind checks of the dataviz method
 (validate_palette.js); three colors are below 3:1 contrast, so every series is named in
 a legend or a direct label and the numbers are in the CSV tables.
@@ -32,6 +32,7 @@ COLORS = {
     "learned": "#eb6834",
     "lm_probe": "#1baf7a",
     "lm_single_pass": "#eda100",
+    "lm_generative": "#e87ba4",
     "rule": "#008300",
 }
 LABELS = {
@@ -39,6 +40,7 @@ LABELS = {
     "learned": "Logistic regression",
     "lm_probe": "LM probe (Qwen3-0.6B)",
     "lm_single_pass": "LM single-pass",
+    "lm_generative": "LM generative (Qwen3-0.6B)",
     "range": "Range check",
     "quantile": "Quantile range check",
     "confidence": "Entropy check",
@@ -70,7 +72,7 @@ def _save(fig, out_path: str | Path) -> None:
 
 
 def _entity(detector: str) -> str:
-    for key in ("lm_single_pass", "lm_probe", "boosted", "learned"):
+    for key in ("lm_single_pass", "lm_probe", "lm_generative", "boosted", "learned"):
         if detector.startswith(key):
             return key
     return "rule"
@@ -95,6 +97,8 @@ def plot_roc_curves(scored_runs: pd.DataFrame, comparison: pd.DataFrame, out_pat
     }
     fig, axes = plt.subplots(1, 2, figsize=(10, 5.4), sharey=True)
     for ax, (level, names) in zip(axes, panels.items()):
+        if level == "whitebox" and "lm_generative_whitebox_zero_shot" in auc.index:
+            names = names[:4] + ["lm_generative_whitebox_zero_shot"] + names[4:]
         for name in names:
             d = scored_runs[scored_runs["detector"] == name]
             scores = np.nan_to_num(d["score"].to_numpy(dtype=float), posinf=np.finfo(float).max)
@@ -132,17 +136,24 @@ def plot_auroc_summary(comparison: pd.DataFrame, out_path: str) -> None:
     _style()
     rows = [
         ("whitebox", "boosted_whitebox_subset"), ("whitebox", "learned_whitebox_subset"),
+        ("whitebox", "lm_probe_1.7b_whitebox_zero_shot"),
         ("whitebox", "lm_probe_whitebox_zero_shot"), ("whitebox", "lm_probe_whitebox_reference"),
-        ("whitebox", "range_whitebox"), ("whitebox", "lm_single_pass_whitebox_zero_shot"),
+        ("whitebox", "range_whitebox"), ("whitebox", "lm_generative_whitebox_zero_shot"),
+        ("whitebox", "lm_single_pass_whitebox_zero_shot"),
         ("whitebox", "lm_single_pass_whitebox_reference"),
+        ("whitebox", "lm_single_pass_1.7b_whitebox_zero_shot"),
         ("blackbox", "boosted_blackbox_subset"), ("blackbox", "learned_blackbox_subset"),
+        ("blackbox", "lm_probe_1.7b_blackbox_zero_shot"),
         ("blackbox", "lm_probe_blackbox_zero_shot"), ("blackbox", "lm_probe_blackbox_reference"),
-        ("blackbox", "confidence_blackbox"), ("blackbox", "lm_single_pass_blackbox_zero_shot"),
+        ("blackbox", "confidence_blackbox"), ("blackbox", "lm_single_pass_1.7b_blackbox_zero_shot"),
+        ("blackbox", "lm_single_pass_blackbox_zero_shot"),
         ("blackbox", "lm_single_pass_blackbox_reference"),
     ]
     table = comparison.set_index("detector")
-    fig, axes = plt.subplots(2, 1, figsize=(8, 7.2), sharex=True,
-                             gridspec_kw={"height_ratios": [7, 7], "hspace": 0.35})
+    rows = [(level, name) for level, name in rows if name in table.index]   # LM rows are optional
+    counts = [sum(lvl == level for lvl, _ in rows) for level in ("whitebox", "blackbox")]
+    fig, axes = plt.subplots(2, 1, figsize=(8, 1.6 + 0.42 * sum(counts)), sharex=True,
+                             gridspec_kw={"height_ratios": counts, "hspace": 0.35})
     for ax, level in zip(axes, ("whitebox", "blackbox")):
         names = [name for lvl, name in rows if lvl == level]
         y = np.arange(len(names))[::-1]
@@ -181,6 +192,7 @@ def _row_label(detector: str) -> str:
         return LABELS[detector.split("_")[0]]
     label = LABELS[entity].replace(" (Qwen3-0.6B)", "")
     if entity.startswith("lm"):
+        label += " " + ("1.7B" if "_1.7b_" in detector else "0.6B")
         label += ", " + ("reference" if detector.endswith("reference") else "zero-shot")
     return label
 
@@ -281,9 +293,10 @@ def plot_overhead(overhead_table: pd.DataFrame, classifier_ms: float, out_path: 
     """Cost vs. detection quality on the Pi (E2), from scripts/09_summarize_overhead.py.
 
     Left: AUROC (LM eval subset) against the time each detector adds per run, log scale.
-    Right: added time per run for every detector, including the generative LM and
-    Qwen3-1.7B (no detection quality measured), as the median with the range over the
-    four prompt types. Filled markers are white-box, hollow are black-box.
+    Squares are Qwen3-1.7B, circles everything else.
+    Right: added time per run for every detector, including the LM prompt types with no
+    detection quality measured, as the median with the range over the prompt types.
+    Filled markers are white-box, hollow are black-box.
     """
     _style()
     table = overhead_table.copy()
@@ -291,13 +304,13 @@ def plot_overhead(overhead_table: pd.DataFrame, classifier_ms: float, out_path: 
         "Boosted trees": "boosted", "Logistic regression": "learned", "LM probe": "lm_probe",
         "LM single-pass": "lm_single_pass", "LM generative": "lm_generative",
         "Range check": "rule", "Entropy check": "rule"})
-    colors = {**COLORS, "lm_generative": "#e87ba4"}   # categorical slot 5
+    colors = COLORS
     fig, (left, right) = plt.subplots(1, 2, figsize=(11.5, 5), gridspec_kw={"width_ratios": [1.1, 1]})
 
     scored = table.dropna(subset=["auroc"])
     for r in scored.itertuples():
         filled = r.access_level == "whitebox"
-        left.plot(r.added_ms, r.auroc, "o", markersize=9, zorder=3,
+        left.plot(r.added_ms, r.auroc, "s" if r.model == "Qwen3-1.7B" else "o", markersize=9, zorder=3,
                   markerfacecolor=colors[r.entity] if filled else "none",
                   markeredgecolor=colors[r.entity], markeredgewidth=2)
     left.axvline(classifier_ms, color=AXIS, linewidth=1, zorder=1)
@@ -314,11 +327,13 @@ def plot_overhead(overhead_table: pd.DataFrame, classifier_ms: float, out_path: 
                           label=label)
                for e, label in (("boosted", "Boosted trees"), ("learned", "Logistic regression"),
                                 ("rule", "Range / entropy check"), ("lm_probe", "LM probe"),
-                                ("lm_single_pass", "LM single-pass"))]
+                                ("lm_single_pass", "LM single-pass"), ("lm_generative", "LM generative"))]
     handles += [plt.Line2D([], [], marker="o", linestyle="", markersize=8, color=TEXT_SECONDARY,
                            label="white-box"),
                 plt.Line2D([], [], marker="o", linestyle="", markersize=8, markerfacecolor="none",
-                           markeredgecolor=TEXT_SECONDARY, markeredgewidth=2, label="black-box")]
+                           markeredgecolor=TEXT_SECONDARY, markeredgewidth=2, label="black-box"),
+                plt.Line2D([], [], marker="s", linestyle="", markersize=8, color=TEXT_SECONDARY,
+                           label="Qwen3-1.7B (circle: 0.6B)")]
     left.legend(handles=handles, loc="center left", fontsize=8)
 
     order = [("Range check", "", "rule"), ("Entropy check", "", "rule"),
@@ -354,6 +369,7 @@ def plot_overhead(overhead_table: pd.DataFrame, classifier_ms: float, out_path: 
                  fontsize=12, fontweight="bold")
     fig.text(0.01, -0.03, "White-box cost includes computing the layer statistics in the model. "
              "LM: median over the four prompt types, line = their range. "
-             "Generative and 1.7B were timed on a few runs only.", color=TEXT_SECONDARY, fontsize=8)
+             "LM probe and 0.6B generative: medians over 500-800 Pi runs; single-pass and 1.7B reference: 4 runs.",
+             color=TEXT_SECONDARY, fontsize=8)
     fig.tight_layout()
     _save(fig, out_path)
