@@ -1,0 +1,3 @@
+run_id,label,access_level,condition,pass,seconds,p_yes,p_no,score,temp_c,prompt_tokens,n_gen_tokens,parsed
+fit-00007003,sdc,whitebox,zero_shot,gen,58.25034432100074,0.02952682543776698,0.9684562569461389,0.029586498968735574,84.8,395,805,True
+fit-00004126,masked,whitebox,zero_shot,gen,22.59249033499964,0.003697373400440609,0.9961368561658637,0.0036979864172527977,86.45,380,277,True
