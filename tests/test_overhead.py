@@ -59,3 +59,34 @@ def test_monitored_module_matches_activation_monitor():
                          for s in whitebox_stats(monitor.activations).values()])
     np.testing.assert_allclose(logits.numpy(), expected_logits.numpy(), rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(stats.numpy(), expected, rtol=1e-4, atol=1e-5)
+
+
+PMIC_SAMPLE = """     3V7_WL_SW_A current(0)=0.00390372A
+     VDD_CORE_A current(7)=2.10000000A
+     3V7_WL_SW_V volt(8)=3.62255900V
+     VDD_CORE_V volt(15)=0.82000000V
+     EXT5V_V volt(24)=5.13586000V
+"""
+
+
+def test_parse_pmic_pairs_volts_and_amps():
+    from sdc.overhead.measure import parse_pmic
+
+    rails = parse_pmic(PMIC_SAMPLE)
+    assert set(rails) == {"3V7_WL_SW", "VDD_CORE"}            # EXT5V has no current
+    assert rails["VDD_CORE"] == pytest.approx(2.1 * 0.82)
+    assert parse_pmic("") == {}
+
+
+def test_power_sampler_and_timed_window():
+    import functools
+    import time
+
+    from sdc.overhead.measure import PowerSampler
+
+    with PowerSampler(0.02, reader=functools.partial(float, 4.0)) as sampler:
+        t = time_per_call(lambda: sum(range(1000)), warmup=1, iterations=10, min_seconds=0.3)
+        assert t["iterations"] > 10 and t["end_s"] - t["start_s"] >= 0.3
+        assert sampler.mean_watts(t["start_s"], t["end_s"]) == pytest.approx(4.0)
+        assert sampler.mean_watts(time.monotonic() + 100, time.monotonic() + 101) is None
+    assert len(sampler.samples) > 5

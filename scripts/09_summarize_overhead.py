@@ -3,7 +3,8 @@
 Action item: Part I.3c / Part III (cost vs. quality, E2)
 
 Reads, all measured on the same fanless (throttled) Raspberry Pi 5:
-    runs/overhead/pi/overhead.json            scripts/09_overhead.py (classical detectors)
+    pi/overhead/results/pi-*/overhead.json    scripts/09_overhead.py (classical detectors;
+                                              the newest folder, or --pi-json)
     pi/lm/results/pi-20261118/*/results.csv   LM probe pass, 400 runs per prompt per split
     pi/lm/results/pi-20261117/pi-0.6b/        LM single-pass and generative (a few runs each)
     pi/lm/results/pi-20261117/pi-1.7b/        the same for Qwen3-1.7B
@@ -11,7 +12,14 @@ and detection quality from <paths.results>/evaluation/lm_comparison.csv.
 
 Cost of a detector = the time it adds per run on top of the classifier (73 ms here). A
 white-box detector also pays for the observation (min/max/mean/std at 6 points, computed
-in the model); a black-box one only reads the logits. Writes
+in the model); a black-box one only reads the logits.
+
+Energy (if the Pi run measured power): energy added per run above idle, in mJ, from the PMIC
+(SoC and memory rails). For the classical detectors it is measured. For the LM it is measured
+if a scripts/power_log.py result for that model exists in the same results folder
+(lm-<model>.json, with "queries" added by hand), and otherwise estimated as LM time x (power
+under full 4-thread load - idle), with the full-load power taken from the classifier phase;
+`energy_source` says which. Writes
 <paths.results>/overhead/overhead.csv and the figure <paths.results>/figures/overhead.
 """
 
@@ -31,6 +39,24 @@ def pi_phases(path: Path) -> tuple[dict, dict]:
     run = json.loads(path.read_text())
     timed = {p["phase"]: p["timing"]["p50_s"] * 1000 for p in run["phases"] if "timing" in p}
     return run, timed
+
+
+def latest_pi_json() -> Path:
+    found = sorted((REPO_ROOT / "pi" / "overhead" / "results").glob("pi-*/overhead.json"))
+    if found:
+        return found[-1]
+    return REPO_ROOT / "runs" / "overhead" / "pi" / "overhead.json"     # the first, timing-only run
+
+
+def energy_inputs(run: dict) -> dict | None:
+    """Active energy per call (mJ) per phase, plus idle and full-load power; None without power."""
+    if run.get("idle_w") is None:
+        return None
+    phases = {p["phase"]: p for p in run["phases"] if "timing" in p}
+    active = {name: (p["power_w"] - run["idle_w"]) * p["timing"]["mean_s"] * 1000
+              for name, p in phases.items() if p.get("power_w") is not None}
+    return {"active_mj": active, "idle_w": run["idle_w"],
+            "full_load_w": phases["classifier"].get("power_w")}
 
 
 def lm_medians() -> pd.DataFrame:
@@ -56,11 +82,21 @@ def lm_peak_mb(model: str) -> float:
     return summary["rss_peak_mb"]
 
 
-def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame) -> pd.DataFrame:
+def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame,
+                lm_power: dict | None = None) -> pd.DataFrame:
     observe = timed["classifier_monitored"] - timed["classifier"]     # white-box observation
     logits = timed["entropy (black-box features)"]                    # softmax features
+    energy = energy_inputs(run)
     auc = quality.set_index("detector")
     classical_mb = run["peak_rss_mb"]
+    def classical_mj(phase: str, level: str) -> float | None:
+        if energy is None:
+            return None
+        e = energy["active_mj"]
+        observe_mj = e["classifier_monitored"] - e["classifier"] if level == "whitebox" else 0.0
+        return observe_mj + e[phase]
+
+    phases = {"range_whitebox": "range check", "confidence_blackbox": "entropy (black-box features)"}
     rows = [
         ("Range check", "classical", "whitebox", observe + timed["range check"], "range_whitebox"),
         ("Entropy check", "classical", "blackbox", logits, "confidence_blackbox"),
@@ -72,7 +108,9 @@ def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame)
     table = [{"detector": name, "family": family, "access_level": level, "model": "",
               "condition": "", "added_ms": ms, "peak_memory_mb": classical_mb, "n_timed": 5000,
               "auroc": auc.loc[key, "auroc_weighted"] if key in auc.index else None,
-              "auroc_in_range": auc.loc[key, "auroc_in_range"] if key in auc.index else None}
+              "auroc_in_range": auc.loc[key, "auroc_in_range"] if key in auc.index else None,
+              "added_mj": classical_mj(phases.get(key, key.replace("_subset", "")), level),
+              "energy_source": "measured" if energy else None}
              for name, family, level, ms, key in rows]
     names = {"probe": "LM probe", "single": "LM single-pass", "gen": "LM generative"}
     keys = {"probe": "lm_probe", "single": "lm_single_pass"}
@@ -81,6 +119,14 @@ def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame)
         key = (f"{keys[r['pass']]}_{r['access_level']}_{r['condition']}"
                if r["pass"] in keys and r["model"] == "0.6b" else None)
         extra = observe if r["access_level"] == "whitebox" else logits
+        measured = (lm_power or {}).get(r["model"])
+        if measured:
+            added_mj, source = measured["active_mj_per_query"], "measured (power_log, all prompts)"
+        elif energy and energy["full_load_w"] is not None:
+            added_mj = r["median_s"] * (energy["full_load_w"] - energy["idle_w"]) * 1000
+            source = "estimated (time x full-load power)"
+        else:
+            added_mj, source = None, None
         table.append({
             "detector": names[r["pass"]], "family": "lm", "access_level": r["access_level"],
             "model": f"Qwen3-{r['model'].upper()}", "condition": r["condition"],
@@ -88,17 +134,31 @@ def build_table(run: dict, timed: dict, lm: pd.DataFrame, quality: pd.DataFrame)
             "n_timed": r["n"],
             "auroc": auc.loc[key, "auroc_weighted"] if key in auc.index else None,
             "auroc_in_range": auc.loc[key, "auroc_in_range"] if key in auc.index else None,
+            "added_mj": added_mj, "energy_source": source,
         })
     out = pd.DataFrame(table)
     out["x_classifier"] = out["added_ms"] / timed["classifier"]
     return out
 
 
-def main(config_path: str | None, pi_json: str) -> None:
+def lm_power(folder: Path) -> dict:
+    """Measured LM energy per query from power_log.py results named lm-<model>.json."""
+    found = {}
+    for path in folder.glob("lm-*.json"):
+        data = json.loads(path.read_text())
+        if data.get("queries") and data.get("active_energy_j") is not None:
+            found[path.stem.removeprefix("lm-")] = {
+                "active_mj_per_query": data["active_energy_j"] * 1000 / data["queries"]}
+    return found
+
+
+def main(config_path: str | None, pi_json: str | None) -> None:
     results = Path(load_config(config_path)["paths"]["results"])
-    run, timed = pi_phases(Path(pi_json))
+    pi_json = Path(pi_json) if pi_json else latest_pi_json()
+    print(f"Pi run: {pi_json.relative_to(REPO_ROOT)}")
+    run, timed = pi_phases(pi_json)
     quality = pd.read_csv(results / "evaluation" / "lm_comparison.csv")
-    table = build_table(run, timed, lm_medians(), quality)
+    table = build_table(run, timed, lm_medians(), quality, lm_power(pi_json.parent))
     out = results / "overhead"
     out.mkdir(parents=True, exist_ok=True)
     table.to_csv(out / "overhead.csv", index=False)
@@ -109,8 +169,12 @@ def main(config_path: str | None, pi_json: str) -> None:
           f"{run['throttled_before']} -> {run['throttled_after']}")
     print(f"classifier alone {timed['classifier']:.1f} ms; white-box observation "
           f"+{timed['classifier_monitored'] - timed['classifier']:.1f} ms\n")
+    if run.get("idle_w") is not None:
+        e = energy_inputs(run)
+        print(f"power (PMIC rails): idle {run['idle_w']:.2f} W, classifier running "
+              f"{e['full_load_w']:.2f} W, classifier {e['active_mj']['classifier']:.1f} mJ per image above idle\n")
     print(table[["detector", "access_level", "model", "condition", "added_ms", "x_classifier",
-                 "peak_memory_mb", "n_timed", "auroc", "auroc_in_range"]]
+                 "added_mj", "energy_source", "peak_memory_mb", "n_timed", "auroc", "auroc_in_range"]]
           .to_string(index=False, float_format=lambda v: f"{v:.3f}"))
     print(f"\nwrote {out / 'overhead.csv'} and {results / 'figures' / 'overhead.png'}")
 
@@ -118,6 +182,7 @@ def main(config_path: str | None, pi_json: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", default=None, help="YAML overlay on configs/default.yaml")
-    parser.add_argument("--pi-json", default=str(REPO_ROOT / "runs" / "overhead" / "pi" / "overhead.json"))
+    parser.add_argument("--pi-json", default=None,
+                        help="default: the newest pi/overhead/results/pi-*/overhead.json")
     args = parser.parse_args()
     main(args.config, args.pi_json)

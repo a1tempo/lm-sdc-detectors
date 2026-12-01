@@ -14,15 +14,25 @@ Reads the kit from scripts/09_prepare_overhead.py and measures, on the Pi CPU:
     end_to_end_*           monitored classifier + features + detector, per image
 plus memory (RSS), CPU temperature and the throttle flags before and after each phase.
 
+Power: a background thread reads the Pi 5 PMIC (`vcgencmd pmic_read_adc`, SoC and memory
+rails, not the whole board) 10 times a second. Idle power is measured for --idle-seconds at
+the start and the end; each timed phase gets its mean power and the energy per call, total
+and above idle (mJ). Fast phases run for at least --min-phase-seconds so the power average
+has enough samples. The raw readings go to power_trace.csv.
+
 The trained detectors are fitted here on the kit's fit features (same settings as
 src/sdc/detectors/classical); this mirrors that code in numpy + scikit-learn because the
-Pi has no PyTorch. Writes <out>/overhead.json and prints a summary. Needs numpy, Pillow,
+Pi has no PyTorch. Writes <out>/overhead.json and <out>/power_trace.csv, and prints a
+summary. <out> defaults to pi/overhead/results/pi-<date>/ inside the repo, so the results
+can be committed for the team. Needs numpy, Pillow,
 PyYAML, ai-edge-litert and scikit-learn (the version in kit.json). On the Pi:
 
     nohup scripts/notify.sh .venv/bin/python scripts/09_overhead.py > ~/overhead.log 2>&1 &
 """
 
 import argparse
+import contextlib
+import csv
 import json
 import platform
 import statistics
@@ -35,8 +45,10 @@ import numpy as np
 from sdc.config import REPO_ROOT, load_config
 from sdc.model.tflite import load_interpreter, preprocess_image, run_tflite_outputs
 from sdc.overhead.measure import (
+    PowerSampler,
     current_rss_bytes,
     peak_rss_bytes,
+    read_pmic_power,
     read_cpu_temp_c,
     read_throttled,
     time_per_call,
@@ -87,16 +99,39 @@ def make_boosted():
 
 
 class Log:
-    def __init__(self):
+    def __init__(self, sampler: PowerSampler | None = None):
         self.phases = []
+        self.sampler = sampler
+        self.idle_w: float | None = None
+
+    def power(self, timing: dict) -> dict:
+        """Mean power over a timed phase and the energy per call (total and above idle)."""
+        if self.sampler is None:
+            return {}
+        values = self.sampler.window(timing["start_s"], timing["end_s"])
+        if not values:
+            return {"power_samples": 0}
+        watts, n = statistics.fmean(values), len(values)
+        result = {"power_w": watts, "power_samples": n,
+                  "energy_mj_per_call": watts * timing["mean_s"] * 1000}
+        if self.idle_w is not None:
+            result["active_energy_mj_per_call"] = (watts - self.idle_w) * timing["mean_s"] * 1000
+        return result
 
     def phase(self, name: str, **result):
+        if "timing" in result:
+            result.update(self.power(result["timing"]))
         entry = {"phase": name, "temp_c": read_cpu_temp_c(), "rss_mb": _mb(current_rss_bytes()),
                  "time": datetime.now(timezone.utc).isoformat(), **result}
         self.phases.append(entry)
         timing = result.get("timing")
         if timing:
             detail = f"p50 {timing['p50_s'] * 1000:8.3f} ms  p95 {timing['p95_s'] * 1000:8.3f} ms"
+            if result.get("power_w") is not None:
+                detail += f"  {result['power_w']:5.2f} W  {result['energy_mj_per_call']:9.3f} mJ"
+        elif "idle_w" in result:
+            watts = "no readings" if result["idle_w"] is None else f"{result['idle_w']:.2f} W"
+            detail = f"{watts} ({result['power_samples']} samples)"
         elif "seconds" in result:
             detail = f"{result['seconds']:.2f} s"
         elif "auroc" in result:
@@ -126,8 +161,34 @@ def main(args) -> None:
     kit = Path(args.kit)
     meta = json.loads((kit / "kit.json").read_text())
     out = Path(args.out)
+    if args.power and read_pmic_power() is None:
+        raise SystemExit("can't read power (vcgencmd pmic_read_adc gave nothing): "
+                         "run on a Pi 5, or pass --no-power to time only")
     out.mkdir(parents=True, exist_ok=True)
-    log = Log()
+    with (PowerSampler(args.power_interval) if args.power else contextlib.nullcontext()) as sampler:
+        log = Log(sampler)
+        run_phases(args, config, kit, meta, out, log)
+        if sampler is not None:
+            with open(out / "power_trace.csv", "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["t_s", "watts", "temp_c"])
+                t0 = sampler.samples[0][0] if sampler.samples else 0.0
+                for t, w, c in sampler.samples:
+                    writer.writerow([round(t - t0, 3), round(w, 4), c])
+
+
+def measure_idle(log: Log, name: str, seconds: float) -> float | None:
+    if log.sampler is None:
+        return None
+    start = time.monotonic()
+    time.sleep(seconds)
+    end = time.monotonic()
+    watts = log.sampler.mean_watts(start, end)
+    log.phase(name, idle_w=watts, power_samples=len(log.sampler.window(start, end)), seconds=seconds)
+    return watts
+
+
+def run_phases(args, config, kit: Path, meta: dict, out: Path, log: Log) -> None:
 
     import sklearn
     if sklearn.__version__ != meta["scikit_learn"]:
@@ -139,7 +200,12 @@ def main(args) -> None:
         "started": datetime.now(timezone.utc).isoformat(), "kit": meta,
     }
     print(f"{info['device']}, {args.threads} threads, start temp {info['temp_before_c']} C, "
-          f"{info['throttled_before']}")
+          f"{info['throttled_before']}, power {'on' if log.sampler else 'off'}")
+    idle_start = measure_idle(log, "idle (start)", args.idle_seconds)
+    if log.sampler is not None and idle_start is None:
+        raise SystemExit("the power reader produced no readings during the idle baseline; "
+                         "check `vcgencmd pmic_read_adc`, or pass --no-power to time only")
+    log.idle_w = idle_start
 
     data_dir = Path(config["paths"]["eurosat_dir"])
     images = [data_dir / p for p in json.loads((kit / "images.json").read_text())]
@@ -157,7 +223,7 @@ def main(args) -> None:
 
     next_image = cycle(images)
     log.phase("preprocess", timing=time_per_call(lambda: preprocess_image(next_image()),
-                                                  warmup=5, iterations=len(images)))
+                                                  warmup=5, iterations=len(images), min_seconds=args.min_phase_seconds if log.sampler else 0.0))
     inputs = [preprocess_image(p) for p in images]
     n_calls = len(inputs) * args.repeats
 
@@ -200,10 +266,11 @@ def main(args) -> None:
     calls = args.detector_calls
 
     log.phase("entropy (black-box features)",
-              timing=time_per_call(lambda: blackbox_from_logits(next_logits()), warmup=50, iterations=calls))
+              timing=time_per_call(lambda: blackbox_from_logits(next_logits()), warmup=50, iterations=calls,
+                                   min_seconds=args.min_phase_seconds if log.sampler else 0.0))
     log.phase("range check",
               timing=time_per_call(lambda: range_score(next_stats()[:, :2].ravel(), low, high),
-                                   warmup=50, iterations=calls))
+                                   warmup=50, iterations=calls, min_seconds=args.min_phase_seconds if log.sampler else 0.0))
 
     def features(level, logit, stat):
         bb = blackbox_from_logits(logit)
@@ -215,7 +282,7 @@ def main(args) -> None:
         level = name.split("_")[1]
         log.phase(name, timing=time_per_call(
             lambda m=model, lv=level: m.predict_proba(features(lv, next_logits(), next_stats())),
-            warmup=50, iterations=calls))
+            warmup=50, iterations=calls, min_seconds=args.min_phase_seconds if log.sampler else 0.0))
 
     for name in ("boosted_whitebox", "learned_whitebox"):
         model = detectors[name]
@@ -229,6 +296,12 @@ def main(args) -> None:
         log.phase(f"end_to_end {name}", timing=time_per_call(end_to_end, warmup=args.warmup,
                                                              iterations=len(inputs)))
 
+    idle_end = measure_idle(log, "idle (end)", args.idle_seconds)
+    idle = [w for w in (idle_start, idle_end) if w is not None]
+    info.update({"idle_w_start": idle_start, "idle_w_end": idle_end,
+                 "idle_w": sum(idle) / len(idle) if idle else None,
+                 "power_source": "vcgencmd pmic_read_adc (sum of V x A over PMIC rails)" if log.sampler else None,
+                 "power_interval_s": args.power_interval if log.sampler else None})
     info.update({"throttled_after": read_throttled(), "temp_after_c": read_cpu_temp_c(),
                  "peak_rss_mb": _mb(peak_rss_bytes()), "finished": datetime.now(timezone.utc).isoformat(),
                  "phases": log.phases})
@@ -241,6 +314,15 @@ def main(args) -> None:
     for name in ("entropy (black-box features)", "range check", "learned_blackbox", "learned_whitebox",
                  "boosted_blackbox", "boosted_whitebox"):
         print(f"  {name:30s} +{timed[name]:.3f} ms per run")
+    if log.sampler is not None:
+        energy = {e["phase"]: e for e in log.phases if "energy_mj_per_call" in e}
+        print(f"\nidle power {info['idle_w']:.2f} W (start {idle_start:.2f}, end {idle_end:.2f})")
+        for name in ("classifier", "classifier_monitored", "range check", "learned_whitebox",
+                     "boosted_blackbox", "boosted_whitebox"):
+            e = energy.get(name)
+            if e:
+                print(f"  {name:30s} {e['power_w']:5.2f} W  {e['energy_mj_per_call']:9.3f} mJ per call")
+        print(f"power readings: {len(log.sampler.samples)} in {out / 'power_trace.csv'}")
     temps = [e["temp_c"] for e in log.phases if e["temp_c"] is not None]
     if temps:
         print(f"temperature {min(temps):.1f}-{max(temps):.1f} C; {info['throttled_before']} -> "
@@ -252,9 +334,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", default=None, help="YAML overlay on configs/default.yaml")
     parser.add_argument("--kit", default=str(REPO_ROOT / "runs" / "overhead_kit"))
-    parser.add_argument("--out", default=str(REPO_ROOT / "runs" / "overhead" / "pi"))
+    parser.add_argument("--out", default=str(REPO_ROOT / "pi" / "overhead" / "results" /
+                                             f"pi-{datetime.now():%Y%m%d}"),
+                        help="default: pi/overhead/results/pi-<date>/ (committed for the team)")
     parser.add_argument("--threads", type=int, default=4, help="LiteRT CPU threads (Pi 5 has 4 cores)")
     parser.add_argument("--repeats", type=int, default=10, help="passes over the images per classifier timing")
     parser.add_argument("--warmup", type=int, default=20, help="untimed inferences before each timing")
     parser.add_argument("--detector-calls", type=int, default=5000, help="timed single-run calls per detector")
+    parser.add_argument("--no-power", dest="power", action="store_false",
+                        help="skip power (e.g. not on a Pi 5)")
+    parser.add_argument("--power-interval", type=float, default=0.1, help="seconds between power readings")
+    parser.add_argument("--idle-seconds", type=float, default=30.0, help="idle power baseline length")
+    parser.add_argument("--min-phase-seconds", type=float, default=10.0,
+                        help="run each fast phase at least this long when measuring power")
     main(parser.parse_args())

@@ -37,7 +37,7 @@ drive. The Pi runner needs only numpy, Pillow, PyYAML and ai-edge-litert, not Py
 5. Results go to `runs/pi_tflite/results.csv` (gitignored). Copy it back to the Mac / Drive.
    Each row has the PyTorch label next to the Pi label (`same_as_pytorch`).
 
-## Overhead of the classical detectors (scripts/09_overhead.py)
+## Overhead and energy of the classical detectors (scripts/09_overhead.py)
 
 1. On the Mac, build the kit (LiteRT environment): `~/.venvs/lm-sdc-tflite/bin/python
    scripts/09_prepare_overhead.py` -> `runs/overhead_kit/` (about 92 MB).
@@ -45,16 +45,29 @@ drive. The Pi runner needs only numpy, Pillow, PyYAML and ai-edge-litert, not Py
    ```bash
    rsync -av --exclude '.venv' --exclude '__pycache__' --exclude '.pytest_cache' \
        --include 'runs/' --include 'runs/overhead_kit/***' --exclude 'runs/*' \
-       ./ reem@<pi>:~/lm-sdc-detectors/
+       ./ reem@reem-rpi.local:~/lm-sdc-detectors/
    ```
 3. On the Pi, with internet once: `.venv/bin/pip install scikit-learn==<kit.json scikit_learn>`.
-4. Run it (keeps going after SSH disconnects; about 15-30 min fanless):
+4. Check that power can be read: `vcgencmd pmic_read_adc` should list `..._A current(..)` and
+   `..._V volt(..)` lines.
+5. Run it (keeps going after SSH disconnects; about 10-15 min fanless):
    ```bash
    nohup scripts/notify.sh .venv/bin/python scripts/09_overhead.py > ~/overhead.log 2>&1 &
    ```
-   Without internet the notification waits and retries for 2 hours. Check with
-   `tail -12 ~/overhead.log`.
-5. Copy `runs/overhead/pi/overhead.json` back to the Mac.
+   Results go to `pi/overhead/results/pi-<date>/` (`overhead.json`, `power_trace.csv`).
+   Copy that folder back to the same place on the Mac and commit it, so the team has it.
+
+**Power** comes from the Pi 5's PMIC (`vcgencmd pmic_read_adc`): the sum of volts x amps over
+its rails (SoC, memory, I/O), read 10 times a second in a separate process. It does not include
+USB, Ethernet or regulator losses, so it is below wall power; it is for comparing workloads on
+the same Pi. Idle power is measured for 30 s at the start and the end, and every phase reports
+its mean power and energy per call (total and above idle). Fast phases run for at least 10 s.
+
+**The LM's energy** can be measured the same way by wrapping any LM command:
+`python scripts/power_log.py --out pi/overhead/results/pi-<date>/lm-0.6b -- <command>`, then add
+`"queries": <number of LM queries the command made>` to the JSON it writes.
+`scripts/09_summarize_overhead.py` uses it; without it, LM energy is estimated as LM time x
+(power under full load - idle) and labeled as an estimate.
 
 The Pi has no fan and throttles at about 85 C; the LM timings were taken the same way, and
 the script logs temperature and `vcgencmd get_throttled` before and after each phase.
